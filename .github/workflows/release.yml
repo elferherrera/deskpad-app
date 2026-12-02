@@ -1,0 +1,129 @@
+# Builds the APK and publishes it as a GitHub Release whenever a v* tag is pushed.
+#
+# Signing (optional): if the ANDROID_KEYSTORE_BASE64 secret is set, the release APK is signed
+# with that keystore; otherwise a debug-signed APK is published instead (still installable, but
+# not upgrade-compatible with a release-signed install).
+#
+# Required repo secrets for release signing (Settings → Secrets and variables → Actions):
+#   ANDROID_KEYSTORE_BASE64  — base64 of the keystore file: base64 -i deskpad-release.jks
+#   ANDROID_KEYSTORE_PASSWORD
+#   ANDROID_KEY_ALIAS
+#   ANDROID_KEY_PASSWORD
+#
+# Publish a release: git tag v0.2-a11y && git push origin v0.2-a11y
+# Or run manually from the Actions tab (creates a build-<sha> tag and release).
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 with Gradle caching
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Decode release keystore
+        id: keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > deskpad-release.jks
+            {
+              echo "storeFile=deskpad-release.jks"
+              echo "storePassword=$ANDROID_KEYSTORE_PASSWORD"
+              echo "keyAlias=$ANDROID_KEY_ALIAS"
+              echo "keyPassword=$ANDROID_KEY_PASSWORD"
+            } > keystore.properties
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run unit tests and build the release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease
+
+      - name: Prepare release assets and checksums
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
+            asset_name=DeskPad-release.apk
+            cp app/build/outputs/apk/release/app-release.apk "$asset_name"
+            cert_sha256=$(keytool -list -v -keystore deskpad-release.jks \
+              -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" 2>/dev/null \
+              | grep 'SHA256:' | head -1 | awk '{print $2}')
+            echo "CERT_SHA256=$cert_sha256" >> "$GITHUB_ENV"
+          else
+            asset_name=DeskPad-debug.apk
+            ./gradlew :app:assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "$asset_name"
+          fi
+          echo "ASSET_NAME=$asset_name" >> "$GITHUB_ENV"
+          apk_sha256=$(sha256sum "$asset_name" | awk '{print $1}')
+          echo "APK_SHA256=$apk_sha256" >> "$GITHUB_ENV"
+
+      - name: Write release notes
+        run: |
+          if [ -n "$CERT_SHA256" ]; then
+            signing_line="Signed with the release keystore — signing cert SHA-256: \`$CERT_SHA256\`"
+          else
+            signing_line="Signed with the debug key. Set the ANDROID_KEYSTORE_BASE64 secret for a release-signed build."
+          fi
+          cat > release-notes.md <<EOF
+          Use your phone as a trackpad and keyboard for an external monitor — no adb, root, Shizuku, or PC.
+
+          ## Install
+
+          1. Download **$ASSET_NAME** below and copy it to your phone.
+          2. Tap it to install (allow "Install unknown apps" for your file manager if prompted).
+          3. Open **DeskPad** and follow the one-time Accessibility setup (~20 seconds). See the [README](https://github.com/${GITHUB_REPOSITORY}#readme).
+
+          ## This build
+
+          - Commit: \`${GITHUB_SHA}\`
+          - SHA-256 ($ASSET_NAME): \`$APK_SHA256\`
+          - $signing_line
+          EOF
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="build-$(git rev-parse --short HEAD)"
+            git tag "$TAG"
+            git push origin "$TAG"
+          fi
+          gh release create "$TAG" \
+            --title "DeskPad $TAG" \
+            --generate-notes \
+            --notes-file release-notes.md \
+            --latest \
+            "$ASSET_NAME#APK — copy to your phone and tap to install"
