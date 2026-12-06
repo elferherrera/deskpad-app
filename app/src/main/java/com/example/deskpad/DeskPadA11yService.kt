@@ -95,20 +95,29 @@ class DeskPadA11yService : AccessibilityService() {
                 val p = cursor.positionFor(displayId)
                 val px = p.x.toInt()
                 val py = p.y.toInt()
-                if (fieldAt(px, py) != null) {
-                    // Tapped a desktop text field: it becomes the typing target, and the tap
-                    // itself gives it input focus, which binds the desktop IME to it.
-                    lastClick = p
-                    syncBuffer()
-                } else if (!pointOnIme(px, py)) {
-                    // Tapped a non-editable OUTSIDE the desktop keyboard. In touch mode such a tap
-                    // clears the field's input focus, dismissing the desktop keyboard. Keep the
-                    // current typing target and re-focus it once the tap lands, so the on-screen
-                    // keyboard stays up and typing continues into the same field. (The tapped
-                    // control still receives its click — non-editables don't rely on input focus.)
-                    // A tap ON the desktop keyboard is excluded: it's a keystroke, and the 250ms
-                    // focus churn afterwards is what made the keyboard collapse mid-typing.
-                    holdTypingTargetFocus()
+                when {
+                    fieldAt(px, py) != null -> {
+                        // Tapped a desktop text field: it becomes the typing target, and the tap
+                        // itself gives it input focus, which binds the desktop IME to it.
+                        lastClick = p
+                        syncBuffer()
+                    }
+                    keyboardPinned -> {
+                        // Tapped elsewhere while the keyboard is pinned (most often: a key on the
+                        // desktop's own keyboard). A dispatched tap is TOUCH input, and touch
+                        // grants window focus — so tapping an IME key steals the desktop app's
+                        // focus and its keyboard collapses; plain ACTION_FOCUS can't restore it.
+                        if (pointOnIme(px, py) && clickImeKeyAt(px, py)) {
+                            // The keyboard exposes its keys as clickable nodes: deliver the
+                            // keystroke through accessibility — no touch, no focus steal.
+                            main.postDelayed({ syncBuffer() }, REGRAB_MS)
+                            continue // keystroke delivered; don't also dispatch a touch tap
+                        }
+                        // No clickable node (or tap outside the keyboard): let the touch tap run,
+                        // then re-grab the field to restore its focus and keep the keyboard up.
+                        scheduleFieldRegrab()
+                    }
+                    else -> holdTypingTargetFocus()
                 }
             }
             pipeline.dispatch(displayId, action)
@@ -182,6 +191,68 @@ class DeskPadA11yService : AccessibilityService() {
             }
         }
         return false
+    }
+
+    /**
+     * Clicks an on-screen keyboard key through the node tree (ACTION_CLICK) instead of a
+     * dispatched touch — a touch would steal window focus and collapse the keyboard. Returns
+     * false when the IME doesn't expose its keys to accessibility.
+     */
+    private fun clickImeKeyAt(x: Int, y: Int): Boolean {
+        val displayId = targetDisplayId
+        if (displayId == INVALID) return false
+        val all = windowsOnAllDisplays
+        for (i in 0 until all.size()) {
+            if (all.keyAt(i) != displayId) continue
+            for (w in all.valueAt(i)) {
+                if (w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+                val hit = w.root?.let { clickableAtPoint(it, x, y) } ?: continue
+                if (hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            }
+        }
+        return false
+    }
+
+    /** The deepest clickable node whose on-screen bounds contain (x, y), if any. */
+    private fun clickableAtPoint(node: AccessibilityNodeInfo, x: Int, y: Int): AccessibilityNodeInfo? {
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        if (!r.contains(x, y)) return null
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { child -> clickableAtPoint(child, x, y)?.let { return it } }
+        }
+        return if (node.isClickable) node else null
+    }
+
+    /**
+     * Restores the keyboard after a dispatched touch tap elsewhere: re-taps the typing-target
+     * field (a touch re-grants the desktop app its window focus and re-binds the IME — the same
+     * mechanism that first opened the keyboard), then re-reads the field text and parks the caret
+     * at its end, since the re-tap moved it to the tap point.
+     */
+    private fun scheduleFieldRegrab() {
+        if (lock.isLocked) return
+        main.postDelayed({
+            if (keyboardPinned && !lock.isLocked) regrabField()
+        }, REGRAB_MS)
+    }
+
+    private fun regrabField() {
+        val p = lastClick ?: return
+        val displayId = targetDisplayId
+        if (displayId == INVALID) return
+        sink.button(displayId, p.x, p.y, primary = true, down = true)
+        sink.button(displayId, p.x, p.y, primary = true, down = false)
+        syncBuffer()
+        targetField()?.let { n ->
+            n.performAction(
+                AccessibilityNodeInfo.ACTION_SET_SELECTION,
+                Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, buffer.length)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, buffer.length)
+                },
+            )
+        }
     }
 
     // ---- keyboard (accessibility edits on the focused desktop field) ----
@@ -416,6 +487,7 @@ class DeskPadA11yService : AccessibilityService() {
         private const val IME_ENTER_RETRY_MS = 180L
         private const val REFOCUS_MS = 250L // after the tap stroke (~40ms) settles and focus moves
         private const val REASSERT_MS = 600L // pinned-keyboard focus re-assert period
+        private const val REGRAB_MS = 250L // after a dispatched keystroke tap lands
         private val SUBMIT_HINTS = listOf("send", "search", "go", "submit", "post", "reply", "return")
 
         /** Set while the service is connected; the UI talks to it through this. */
