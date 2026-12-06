@@ -91,11 +91,35 @@ class DeskPadA11yService : AccessibilityService() {
             // Remember where the user clicked on the desktop — that's the text field to type into,
             // since it is never truly input-focused while this app is foreground.
             if (action == com.example.deskpad.core.GestureAction.LeftClick) {
-                lastClick = cursor.positionFor(displayId)
-                syncBuffer()
+                val p = cursor.positionFor(displayId)
+                if (fieldAt(p.x.toInt(), p.y.toInt()) != null) {
+                    // Tapped a desktop text field: it becomes the typing target, and the tap
+                    // itself gives it input focus, which binds the desktop IME to it.
+                    lastClick = p
+                    syncBuffer()
+                } else {
+                    // Tapped a non-editable. In touch mode such a tap clears the field's input
+                    // focus, dismissing the desktop keyboard. Keep the current typing target and
+                    // re-focus it once the tap lands, so the on-screen keyboard stays up and
+                    // typing continues into the same field. (The tapped control still receives
+                    // its click — non-editables don't rely on input focus.)
+                    holdTypingTargetFocus()
+                }
             }
             pipeline.dispatch(displayId, action)
         }
+    }
+
+    /**
+     * Re-asserts input focus on the typing target shortly after a tap elsewhere, restoring the
+     * desktop's IME for the field. A no-op if the field never lost focus, and harmless if the
+     * field has gone (performAction on a stale node just returns false).
+     */
+    private fun holdTypingTargetFocus() {
+        if (lock.isLocked) return
+        main.postDelayed({
+            targetField()?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        }, REFOCUS_MS)
     }
 
     fun setLocked(locked: Boolean) {
@@ -256,24 +280,23 @@ class DeskPadA11yService : AccessibilityService() {
     }
 
     /**
-     * The input-focused editable node on a NON-default display (the external desktop), if any.
-     *
-     * Uses getWindowsOnAllDisplays() — NOT getWindows(), which only returns the default display's
-     * windows and is why earlier attempts never saw the external field.
-     */
-    /**
      * The editable node the user last clicked on the external display — found by coordinates, not
      * focus, because the desktop field is never truly input-focused while this app is foreground.
      */
     private fun targetField(): AccessibilityNodeInfo? {
         val p = lastClick ?: return null
+        return fieldAt(p.x.toInt(), p.y.toInt())
+    }
+
+    /** The deepest editable node at (x, y) on the external display, if any. */
+    private fun fieldAt(x: Int, y: Int): AccessibilityNodeInfo? {
         val displayId = targetDisplayId
         if (displayId == INVALID) return null
         val all = windowsOnAllDisplays
         for (i in 0 until all.size()) {
             if (all.keyAt(i) != displayId) continue
             for (w in all.valueAt(i)) {
-                val hit = w.root?.let { editableAtPoint(it, p.x.toInt(), p.y.toInt()) }
+                val hit = w.root?.let { editableAtPoint(it, x, y) }
                 if (hit != null) return hit
             }
         }
@@ -336,6 +359,7 @@ class DeskPadA11yService : AccessibilityService() {
     companion object {
         private const val INVALID = -1
         private const val IME_ENTER_RETRY_MS = 180L
+        private const val REFOCUS_MS = 250L // after the tap stroke (~40ms) settles and focus moves
         private val SUBMIT_HINTS = listOf("send", "search", "go", "submit", "post", "reply", "return")
 
         /** Set while the service is connected; the UI talks to it through this. */
