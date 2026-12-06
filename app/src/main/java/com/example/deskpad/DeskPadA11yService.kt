@@ -11,6 +11,7 @@ import android.util.DisplayMetrics
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.example.deskpad.core.Bounds
 import com.example.deskpad.core.CursorController
 import com.example.deskpad.core.DisplayInfo
@@ -92,17 +93,21 @@ class DeskPadA11yService : AccessibilityService() {
             // since it is never truly input-focused while this app is foreground.
             if (action == com.example.deskpad.core.GestureAction.LeftClick) {
                 val p = cursor.positionFor(displayId)
-                if (fieldAt(p.x.toInt(), p.y.toInt()) != null) {
+                val px = p.x.toInt()
+                val py = p.y.toInt()
+                if (fieldAt(px, py) != null) {
                     // Tapped a desktop text field: it becomes the typing target, and the tap
                     // itself gives it input focus, which binds the desktop IME to it.
                     lastClick = p
                     syncBuffer()
-                } else {
-                    // Tapped a non-editable. In touch mode such a tap clears the field's input
-                    // focus, dismissing the desktop keyboard. Keep the current typing target and
-                    // re-focus it once the tap lands, so the on-screen keyboard stays up and
-                    // typing continues into the same field. (The tapped control still receives
-                    // its click — non-editables don't rely on input focus.)
+                } else if (!pointOnIme(px, py)) {
+                    // Tapped a non-editable OUTSIDE the desktop keyboard. In touch mode such a tap
+                    // clears the field's input focus, dismissing the desktop keyboard. Keep the
+                    // current typing target and re-focus it once the tap lands, so the on-screen
+                    // keyboard stays up and typing continues into the same field. (The tapped
+                    // control still receives its click — non-editables don't rely on input focus.)
+                    // A tap ON the desktop keyboard is excluded: it's a keystroke, and the 250ms
+                    // focus churn afterwards is what made the keyboard collapse mid-typing.
                     holdTypingTargetFocus()
                 }
             }
@@ -153,9 +158,30 @@ class DeskPadA11yService : AccessibilityService() {
         override fun run() {
             if (keyboardPinned && !lock.isLocked) {
                 targetField()?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                // Typing on the DESKTOP keyboard bypasses this service, so the local text mirror
+                // would drift — re-read the field each cycle to keep phone-side typing accurate.
+                syncBuffer()
             }
             if (keyboardPinned) main.postDelayed(this, REASSERT_MS)
         }
+    }
+
+    /** True when (x, y) falls inside the IME window shown on the external display. */
+    private fun pointOnIme(x: Int, y: Int): Boolean {
+        val displayId = targetDisplayId
+        if (displayId == INVALID) return false
+        val all = windowsOnAllDisplays
+        for (i in 0 until all.size()) {
+            if (all.keyAt(i) != displayId) continue
+            for (w in all.valueAt(i)) {
+                if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                    val r = Rect()
+                    w.getBoundsInScreen(r)
+                    if (r.contains(x, y)) return true
+                }
+            }
+        }
+        return false
     }
 
     // ---- keyboard (accessibility edits on the focused desktop field) ----

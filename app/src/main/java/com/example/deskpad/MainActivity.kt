@@ -35,7 +35,7 @@ class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var statusDot: View
     private lateinit var lockButton: Button
-    private lateinit var pinButton: Button
+    private lateinit var keyboardButton: Button
     private lateinit var lockOverlay: FrameLayout
     private lateinit var keyboardPanel: LinearLayout
     private lateinit var kbStatus: TextView
@@ -100,20 +100,10 @@ class MainActivity : Activity() {
         lockButton.text = if (s.locked) "🔒" else "🔓"
         lockButton.setTextColor(if (s.locked) WARN else MUTED)
         lockOverlay.visibility = if (s.locked) View.VISIBLE else View.GONE
-        pinButton.setTextColor(if (s.keyboardPinned) GOOD else MUTED)
-    }
-
-    /** Pins/unpins the desktop's on-screen keyboard (see [DeskPadA11yService.setKeyboardPinned]). */
-    private fun toggleKeyboardPin() {
-        val svc = service ?: return
-        val pin = !svc.isKeyboardPinned
-        svc.setKeyboardPinned(pin)
-        Toast.makeText(
-            this,
-            if (pin) "Desktop keyboard pinned — it stays up while you use the trackpad"
-            else "Desktop keyboard pin released",
-            Toast.LENGTH_SHORT,
-        ).show()
+        // The ⌨ toggle drives both keyboards: the phone-side panel and the pinned desktop IME.
+        // Synced from the service so an activity restart can't desynchronise the two.
+        keyboardButton.setTextColor(if (s.keyboardPinned) GOOD else MUTED)
+        keyboardPanel.visibility = if (s.keyboardPinned) View.VISIBLE else View.GONE
     }
 
     private fun openAccessibilitySettings() {
@@ -128,9 +118,9 @@ class MainActivity : Activity() {
     private fun locked() = service?.isLocked == true
 
     private fun toggleKeyboard() {
-        val show = keyboardPanel.visibility != View.VISIBLE
-        keyboardPanel.visibility = if (show) View.VISIBLE else View.GONE
-        if (show) refreshKbStatus()
+        val svc = service ?: return
+        svc.setKeyboardPinned(!svc.isKeyboardPinned)
+        if (svc.isKeyboardPinned) refreshKbStatus()
     }
 
     private fun onKey(c: Char) {
@@ -384,9 +374,8 @@ class MainActivity : Activity() {
             text = "Starting…"; setTextColor(TEXT); textSize = 12f; typeface = Typeface.MONOSPACE
         }
         bar.addView(statusText, LinearLayout.LayoutParams(0, WRAP, 1f))
-        bar.addView(iconButton("⌨") { toggleKeyboard() })
-        pinButton = iconButton("📌") { toggleKeyboardPin() }
-        bar.addView(pinButton)
+        keyboardButton = iconButton("⌨") { toggleKeyboard() }
+        bar.addView(keyboardButton)
         lockButton = iconButton("🔓") { service?.setLocked(true) }
         bar.addView(lockButton)
         return bar
