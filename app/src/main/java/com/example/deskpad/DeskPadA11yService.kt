@@ -32,7 +32,7 @@ import com.example.deskpad.core.PadFrame
  */
 class DeskPadA11yService : AccessibilityService() {
 
-    data class State(val external: DisplayInfo?, val locked: Boolean)
+    data class State(val external: DisplayInfo?, val locked: Boolean, val keyboardPinned: Boolean)
 
     var onState: ((State) -> Unit)? = null
         set(value) { field = value; value?.invoke(currentState()) }
@@ -129,6 +129,34 @@ class DeskPadA11yService : AccessibilityService() {
     }
 
     val isLocked: Boolean get() = lock.isLocked
+
+    // ---- pinned keyboard ----
+    //
+    // Re-focusing only after taps proved insufficient: the desktop can drop the field's IME even
+    // on pointer movement alone. When pinned, a periodic re-assert keeps input focus — and so the
+    // desktop's on-screen keyboard — on the typing target, whatever dismisses it. ACTION_FOCUS on
+    // an already-focused node is a cheap no-op, and on a stale/missing field it just returns
+    // false. Pinned state lives here (not the activity) so it survives UI restarts.
+
+    private var keyboardPinned = false
+
+    val isKeyboardPinned: Boolean get() = keyboardPinned
+
+    fun setKeyboardPinned(pinned: Boolean) {
+        keyboardPinned = pinned
+        main.removeCallbacks(reassertFocus)
+        if (pinned) main.post(reassertFocus)
+        notifyState()
+    }
+
+    private val reassertFocus = object : Runnable {
+        override fun run() {
+            if (keyboardPinned && !lock.isLocked) {
+                targetField()?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            }
+            if (keyboardPinned) main.postDelayed(this, REASSERT_MS)
+        }
+    }
 
     // ---- keyboard (accessibility edits on the focused desktop field) ----
     //
@@ -346,7 +374,8 @@ class DeskPadA11yService : AccessibilityService() {
             }
         )
 
-    private fun currentState() = State(if (targetDisplayId == INVALID) null else resolveExternal(), lock.isLocked)
+    private fun currentState() =
+        State(if (targetDisplayId == INVALID) null else resolveExternal(), lock.isLocked, keyboardPinned)
 
     private fun notifyState() {
         val s = currentState()
@@ -360,6 +389,7 @@ class DeskPadA11yService : AccessibilityService() {
         private const val INVALID = -1
         private const val IME_ENTER_RETRY_MS = 180L
         private const val REFOCUS_MS = 250L // after the tap stroke (~40ms) settles and focus moves
+        private const val REASSERT_MS = 600L // pinned-keyboard focus re-assert period
         private val SUBMIT_HINTS = listOf("send", "search", "go", "submit", "post", "reply", "return")
 
         /** Set while the service is connected; the UI talks to it through this. */
